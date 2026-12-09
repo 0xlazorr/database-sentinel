@@ -111,6 +111,20 @@ class TestDatasetReconciler(unittest.TestCase):
         self.assertEqual(metrics["inserted"], 1)
         Path(csv_file.name).unlink(missing_ok=True)
 
+    def test_06_integrity_error_quarantined_without_crash(self):
+        """Test that NOT NULL / constraint violations are quarantined cleanly."""
+        bad_rows = [
+            {"sku": "SKU-BAD", "name": None, "price": 10.0, "supplier_id": 1}
+        ]
+        metrics = self.reconciler.reconcile_dataset("products", bad_rows, key_column="sku")
+        self.assertEqual(metrics["inserted"], 0)
+        self.assertEqual(metrics["quarantined_invalid"], 1)
+
+    def test_07_invalid_key_column_rejected(self):
+        """Test that non-existent or unsafe key_column raises ValueError."""
+        with self.assertRaises(ValueError):
+            self.reconciler.reconcile_dataset("products", [], key_column="sku; DROP TABLE products")
+
 
 if __name__ == "__main__":
     unittest.main()

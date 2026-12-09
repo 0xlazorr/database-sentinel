@@ -8,7 +8,7 @@ import json
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
 
-from sentinel.engine import DatabaseEngine
+from sentinel.engine import DatabaseEngine, quote_identifier
 
 
 class DatabaseHealer:
@@ -53,14 +53,18 @@ class DatabaseHealer:
                     diagnostics["flaws_detected"] += 1
 
             # 2. Check for orphan foreign keys
+            q_tbl = quote_identifier(tbl)
             for fk in fks:
                 from_col = fk["from"]
                 to_tbl = fk["table"]
                 to_col = fk["to"]
+                q_from_col = quote_identifier(from_col)
+                q_to_tbl = quote_identifier(to_tbl)
+                q_to_col = quote_identifier(to_col)
                 cursor.execute(f"""
-                    SELECT COUNT(*) FROM {tbl} 
-                    WHERE {from_col} IS NOT NULL 
-                    AND {from_col} NOT IN (SELECT {to_col} FROM {to_tbl});
+                    SELECT COUNT(*) FROM {q_tbl} 
+                    WHERE {q_from_col} IS NOT NULL 
+                    AND {q_from_col} NOT IN (SELECT {q_to_col} FROM {q_to_tbl});
                 """)
                 orphan_count = cursor.fetchone()[0]
                 if orphan_count > 0:
@@ -78,7 +82,8 @@ class DatabaseHealer:
                 ctype = c["type"]
                 if any(k in cname for k in ["balance", "quantity", "price", "amount", "inventory", "stock"]):
                     if "INT" in ctype or "NUM" in ctype or "REAL" in ctype or "FLOAT" in ctype:
-                        cursor.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {c['name']} < 0;")
+                        q_col = quote_identifier(c["name"])
+                        cursor.execute(f"SELECT COUNT(*) FROM {q_tbl} WHERE {q_col} < 0;")
                         neg_count = cursor.fetchone()[0]
                         if neg_count > 0:
                             diagnostics["negative_numerical_flaws"].append({
@@ -103,18 +108,21 @@ class DatabaseHealer:
             for idx in indexes:
                 indexed_columns.update(idx["columns"])
 
+            q_tbl = quote_identifier(tbl)
             for fk in fks:
                 col = fk["from"]
                 if col not in indexed_columns:
                     idx_name = f"idx_{tbl}_{col}"
-                    sql = f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl}({col});"
+                    q_idx = quote_identifier(idx_name)
+                    q_col = quote_identifier(col)
+                    sql = f"CREATE INDEX IF NOT EXISTS {q_idx} ON {q_tbl}({q_col});"
                     cursor.execute(sql)
                     self.conn.commit()
                     created_indexes.append(idx_name)
                     self.engine.log_action(
                         "HEAL_CREATE_INDEX", tbl, None,
                         after_state={"index": idx_name, "column": col},
-                        details=f"Auto-generated performance index to eliminate sequential scans"
+                        details="Auto-generated performance index to eliminate sequential scans"
                     )
 
         return created_indexes
@@ -126,15 +134,21 @@ class DatabaseHealer:
         healed_count = 0
 
         for tbl in tables:
+            q_tbl = quote_identifier(tbl)
             cols = self.engine.get_columns(tbl)
             pk_cols = [c["name"] for c in cols if c["pk"]]
             pk = pk_cols[0] if pk_cols else None
+            q_pk = quote_identifier(pk) if pk else None
 
             for c in cols:
                 cname = c["name"].lower()
+                ctype = c["type"]
                 col_real_name = c["name"]
                 if any(k in cname for k in ["balance", "quantity", "inventory", "stock"]):
-                    cursor.execute(f"SELECT * FROM {tbl} WHERE {col_real_name} < 0;")
+                    if not ("INT" in ctype or "NUM" in ctype or "REAL" in ctype or "FLOAT" in ctype):
+                        continue
+                    q_col = quote_identifier(col_real_name)
+                    cursor.execute(f"SELECT * FROM {q_tbl} WHERE {q_col} < 0;")
                     flawed_rows = [dict(r) for r in cursor.fetchall()]
 
                     for row in flawed_rows:
@@ -144,18 +158,20 @@ class DatabaseHealer:
                             self.engine.quarantine_record(
                                 tbl, row, f"Illegal negative value in column '{col_real_name}' ({row[col_real_name]})", severity="HIGH"
                             )
-                            if pk:
-                                cursor.execute(f"DELETE FROM {tbl} WHERE {pk} = ?", (row[pk],))
+                            if q_pk:
+                                cursor.execute(f"DELETE FROM {q_tbl} WHERE {q_pk} = ?", (row[pk],))
                             else:
-                                cursor.execute(f"DELETE FROM {tbl} WHERE {col_real_name} = ?", (row[col_real_name],))
+                                cursor.execute(f"DELETE FROM {q_tbl} WHERE {q_col} = ?", (row[col_real_name],))
                             self.engine.log_action(
                                 "HEAL_QUARANTINE_NEGATIVE", tbl, row_id,
                                 before_state=row, details=f"Quarantined record with invalid negative {col_real_name}"
                             )
                         else:
                             # Clamp to zero
-                            if pk:
-                                cursor.execute(f"UPDATE {tbl} SET {col_real_name} = 0 WHERE {pk} = ?", (row[pk],))
+                            if q_pk:
+                                cursor.execute(f"UPDATE {q_tbl} SET {q_col} = 0 WHERE {q_pk} = ?", (row[pk],))
+                            else:
+                                cursor.execute(f"UPDATE {q_tbl} SET {q_col} = 0 WHERE {q_col} = ?", (row[col_real_name],))
                             self.engine.log_action(
                                 "HEAL_CLAMP_NEGATIVE", tbl, row_id,
                                 before_state=row[col_real_name], after_state=0,
@@ -179,12 +195,18 @@ class DatabaseHealer:
         if accounts_table not in tables or transactions_table not in tables:
             return []
 
+        q_accounts = quote_identifier(accounts_table)
+        q_transactions = quote_identifier(transactions_table)
+        q_acc_id = quote_identifier(account_id_col)
+        q_balance = quote_identifier(balance_col)
+        q_amount = quote_identifier(amount_col)
+
         repaired_accounts = []
         cursor.execute(f"""
-            SELECT a.{account_id_col}, a.{balance_col}, COALESCE(SUM(t.{amount_col}), 0) AS calculated_sum
-            FROM {accounts_table} a
-            LEFT JOIN {transactions_table} t ON a.{account_id_col} = t.{account_id_col}
-            GROUP BY a.{account_id_col}, a.{balance_col};
+            SELECT a.{q_acc_id}, a.{q_balance}, COALESCE(SUM(t.{q_amount}), 0) AS calculated_sum
+            FROM {q_accounts} a
+            LEFT JOIN {q_transactions} t ON a.{q_acc_id} = t.{q_acc_id}
+            GROUP BY a.{q_acc_id}, a.{q_balance};
         """)
 
         for row in cursor.fetchall():
@@ -195,7 +217,7 @@ class DatabaseHealer:
             # Check if discrepancy exists
             if abs(stored_bal - calc_sum) > 0.001:
                 # Auto-heal balance to match transaction ledger
-                cursor.execute(f"UPDATE {accounts_table} SET {balance_col} = ? WHERE {account_id_col} = ?", (calc_sum, acc_id))
+                cursor.execute(f"UPDATE {q_accounts} SET {q_balance} = ? WHERE {q_acc_id} = ?", (calc_sum, acc_id))
                 self.engine.log_action(
                     "HEAL_LEDGER_RECONCILIATION", accounts_table, acc_id,
                     before_state={balance_col: stored_bal},

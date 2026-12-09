@@ -7,10 +7,11 @@ deduplicates entities, and verifies cryptographic state parity across sources.
 import csv
 import json
 import hashlib
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Set
 
-from sentinel.engine import DatabaseEngine
+from sentinel.engine import DatabaseEngine, quote_identifier
 
 
 class DatasetReconciler:
@@ -30,6 +31,7 @@ class DatasetReconciler:
           3. Idempotent upserting with field-level drift detection.
           4. Comprehensive action audit logging.
         """
+        q_target_table = quote_identifier(target_table)
         table_cols = {c["name"]: c for c in self.engine.get_columns(target_table)}
         if not table_cols:
             raise ValueError(f"Target table '{target_table}' does not exist in database.")
@@ -38,6 +40,9 @@ class DatasetReconciler:
         if not key_column:
             pk_cols = [c["name"] for c in table_cols.values() if c["pk"]]
             key_column = pk_cols[0] if pk_cols else list(table_cols.keys())[0]
+        elif key_column not in table_cols:
+            raise ValueError(f"Key column '{key_column}' does not exist in table '{target_table}'.")
+        q_key_col = quote_identifier(key_column)
 
         # Inspect foreign keys for target table
         fks = self.engine.get_foreign_keys(target_table)
@@ -76,7 +81,9 @@ class DatasetReconciler:
                 fk_val = row.get(from_col)
                 if fk_val is not None and str(fk_val).strip() != "":
                     # Check parent existence
-                    cursor.execute(f"SELECT COUNT(*) FROM {to_tbl} WHERE {to_col} = ?", (fk_val,))
+                    q_to_tbl = quote_identifier(to_tbl)
+                    q_to_col = quote_identifier(to_col)
+                    cursor.execute(f"SELECT COUNT(*) FROM {q_to_tbl} WHERE {q_to_col} = ?", (fk_val,))
                     if cursor.fetchone()[0] == 0:
                         is_orphan = True
                         orphan_detail = f"Foreign key '{from_col}'={fk_val} references non-existent {to_tbl}({to_col})"
@@ -99,7 +106,7 @@ class DatasetReconciler:
                     continue
 
             # 2. Check existing record in target table
-            cursor.execute(f"SELECT * FROM {target_table} WHERE {key_column} = ?", (row_key_val,))
+            cursor.execute(f"SELECT * FROM {q_target_table} WHERE {q_key_col} = ?", (row_key_val,))
             existing = cursor.fetchone()
 
             # Align row columns to matching target table columns
@@ -109,11 +116,11 @@ class DatasetReconciler:
                 # INSERT NEW RECORD
                 cols = list(valid_fields.keys())
                 placeholders = ", ".join(["?"] * len(cols))
-                col_names = ", ".join(cols)
+                col_names = ", ".join(quote_identifier(c) for c in cols)
                 values = [valid_fields[c] for c in cols]
                 
                 try:
-                    cursor.execute(f"INSERT INTO {target_table} ({col_names}) VALUES ({placeholders})", values)
+                    cursor.execute(f"INSERT INTO {q_target_table} ({col_names}) VALUES ({placeholders})", values)
                     self.conn.commit()
                     self.engine.log_action(
                         "RECONCILE_INSERT", target_table, row_key_val,
@@ -122,6 +129,7 @@ class DatasetReconciler:
                     metrics["inserted"] += 1
                     metrics["actions_logged"] += 1
                 except sqlite3.IntegrityError as err:
+                    self.conn.rollback()
                     self.engine.quarantine_record(target_table, row, f"Integrity constraint violation: {err}", severity="HIGH")
                     metrics["quarantined_invalid"] += 1
             else:
@@ -150,17 +158,22 @@ class DatasetReconciler:
 
                 if drift_detected:
                     # UPDATE AND RECONCILE DRIFT
-                    set_clauses = ", ".join([f"{c} = ?" for c in valid_fields.keys()])
+                    set_clauses = ", ".join([f"{quote_identifier(c)} = ?" for c in valid_fields.keys()])
                     values = list(valid_fields.values()) + [row_key_val]
-                    cursor.execute(f"UPDATE {target_table} SET {set_clauses} WHERE {key_column} = ?", values)
-                    self.conn.commit()
-                    self.engine.log_action(
-                        "RECONCILE_DRIFT_UPDATE", target_table, row_key_val,
-                        before_state=existing_dict, after_state=valid_fields,
-                        details=f"Drift resolved across fields: {list(drift_details.keys())}"
-                    )
-                    metrics["drift_updated"] += 1
-                    metrics["actions_logged"] += 1
+                    try:
+                        cursor.execute(f"UPDATE {q_target_table} SET {set_clauses} WHERE {q_key_col} = ?", values)
+                        self.conn.commit()
+                        self.engine.log_action(
+                            "RECONCILE_DRIFT_UPDATE", target_table, row_key_val,
+                            before_state=existing_dict, after_state=valid_fields,
+                            details=f"Drift resolved across fields: {list(drift_details.keys())}"
+                        )
+                        metrics["drift_updated"] += 1
+                        metrics["actions_logged"] += 1
+                    except sqlite3.IntegrityError as err:
+                        self.conn.rollback()
+                        self.engine.quarantine_record(target_table, row, f"Integrity constraint violation on update: {err}", severity="HIGH")
+                        metrics["quarantined_invalid"] += 1
                 else:
                     metrics["identical_duplicates"] += 1
 
@@ -183,13 +196,18 @@ class DatasetReconciler:
     def audit_parity(self, target_table: str, benchmark_data: List[Dict[str, Any]], 
                      key_column: Optional[str] = None) -> Dict[str, Any]:
         """Compares target table state against a secondary dataset to calculate parity metrics."""
+        q_target_table = quote_identifier(target_table)
         table_cols = {c["name"]: c for c in self.engine.get_columns(target_table)}
+        if not table_cols:
+            raise ValueError(f"Target table '{target_table}' does not exist in database.")
         if not key_column:
             pk_cols = [c["name"] for c in table_cols.values() if c["pk"]]
             key_column = pk_cols[0] if pk_cols else list(table_cols.keys())[0]
+        elif key_column not in table_cols:
+            raise ValueError(f"Key column '{key_column}' does not exist in table '{target_table}'.")
 
         cursor = self.conn.cursor()
-        cursor.execute(f"SELECT * FROM {target_table}")
+        cursor.execute(f"SELECT * FROM {q_target_table}")
         db_rows = {str(dict(r)[key_column]): dict(r) for r in cursor.fetchall()}
 
         source_rows = {}
@@ -233,33 +251,38 @@ class DatasetReconciler:
         healed_report = {}
 
         for tbl in tables:
+            q_tbl = quote_identifier(tbl)
             fks = self.engine.get_foreign_keys(tbl)
             for fk in fks:
                 from_col = fk["from"]
                 to_tbl = fk["table"]
                 to_col = fk["to"]
+                q_from_col = quote_identifier(from_col)
+                q_to_tbl = quote_identifier(to_tbl)
+                q_to_col = quote_identifier(to_col)
 
                 # Find orphan rows
                 cursor.execute(f"""
-                    SELECT * FROM {tbl} 
-                    WHERE {from_col} IS NOT NULL 
-                    AND {from_col} NOT IN (SELECT {to_col} FROM {to_tbl});
+                    SELECT * FROM {q_tbl} 
+                    WHERE {q_from_col} IS NOT NULL 
+                    AND {q_from_col} NOT IN (SELECT {q_to_col} FROM {q_to_tbl});
                 """)
                 orphans = [dict(r) for r in cursor.fetchall()]
 
                 if orphans:
                     # Quarantine each orphan row to ensure 100% referential integrity
+                    pk_cols = [c["name"] for c in self.engine.get_columns(tbl) if c["pk"]]
                     for orphan in orphans:
                         reason = f"Dangling foreign key: {from_col}={orphan[from_col]} does not exist in parent {to_tbl}({to_col})"
                         self.engine.quarantine_record(tbl, orphan, reason, severity="HIGH")
                         
                         # Delete the orphan from the child table
-                        pk_cols = [c["name"] for c in self.engine.get_columns(tbl) if c["pk"]]
                         if pk_cols:
                             pk = pk_cols[0]
-                            cursor.execute(f"DELETE FROM {tbl} WHERE {pk} = ?", (orphan[pk],))
+                            q_pk = quote_identifier(pk)
+                            cursor.execute(f"DELETE FROM {q_tbl} WHERE {q_pk} = ?", (orphan[pk],))
                         else:
-                            cursor.execute(f"DELETE FROM {tbl} WHERE {from_col} = ?", (orphan[from_col],))
+                            cursor.execute(f"DELETE FROM {q_tbl} WHERE {q_from_col} = ?", (orphan[from_col],))
                         
                         self.engine.log_action(
                             "HEAL_DANGLING_FOREIGN_KEY", tbl, orphan.get(from_col),

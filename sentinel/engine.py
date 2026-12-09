@@ -5,10 +5,28 @@ and automated initialization of self-healing metadata tables.
 """
 
 import os
+import re
 import json
 import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def validate_identifier(name: str) -> str:
+    """Validates a SQL identifier (table, column, or index name) to prevent SQL injection."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        raise ValueError(f"Invalid SQL identifier: {name!r}")
+    if not _IDENT_RE.match(name):
+        raise ValueError(f"Unsafe SQL identifier: {name!r}")
+    return name
+
+
+def quote_identifier(name: str) -> str:
+    """Validates and double-quotes a SQL identifier for safe interpolation."""
+    valid = validate_identifier(name)
+    return '"' + valid.replace('"', '""') + '"'
 
 
 class DatabaseEngine:
@@ -21,11 +39,25 @@ class DatabaseEngine:
 
     def _connect(self) -> sqlite3.Connection:
         """Establishes an ACID-compliant connection with WAL and foreign key enforcement."""
+        is_new_file = self.db_path != ":memory:" and not Path(self.db_path).exists()
         conn = sqlite3.connect(self.db_path, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         conn.execute("PRAGMA busy_timeout = 5000;")
+        if self.db_path != ":memory:":
+            conn.execute("PRAGMA journal_mode = WAL;")
+            if is_new_file:
+                try:
+                    os.chmod(self.db_path, 0o600)
+                except OSError:
+                    pass
         return conn
+
+    def __enter__(self) -> "DatabaseEngine":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
 
     def get_connection(self) -> sqlite3.Connection:
         """Returns the active database connection."""
@@ -96,8 +128,9 @@ class DatabaseEngine:
 
     def get_columns(self, table_name: str) -> List[Dict[str, Any]]:
         """Introspects column definitions, types, nullability, and primary key status."""
+        q_table = quote_identifier(table_name)
         cursor = self.conn.cursor()
-        cursor.execute(f"PRAGMA table_info({table_name});")
+        cursor.execute(f"PRAGMA table_info({q_table});")
         columns = []
         for row in cursor.fetchall():
             columns.append({
@@ -112,8 +145,9 @@ class DatabaseEngine:
 
     def get_foreign_keys(self, table_name: str) -> List[Dict[str, Any]]:
         """Introspects foreign key relationships for a given table."""
+        q_table = quote_identifier(table_name)
         cursor = self.conn.cursor()
-        cursor.execute(f"PRAGMA foreign_key_list({table_name});")
+        cursor.execute(f"PRAGMA foreign_key_list({q_table});")
         fks = []
         for row in cursor.fetchall():
             fks.append({
@@ -129,13 +163,15 @@ class DatabaseEngine:
 
     def get_indexes(self, table_name: str) -> List[Dict[str, Any]]:
         """Introspects explicit and implicit indexes defined on a table."""
+        q_table = quote_identifier(table_name)
         cursor = self.conn.cursor()
-        cursor.execute(f"PRAGMA index_list({table_name});")
+        cursor.execute(f"PRAGMA index_list({q_table});")
         indexes = []
         for row in cursor.fetchall():
             idx_name = row[1]
             is_unique = bool(row[2])
-            cursor.execute(f"PRAGMA index_info({idx_name});")
+            q_idx = quote_identifier(idx_name)
+            cursor.execute(f"PRAGMA index_info({q_idx});")
             col_rows = cursor.fetchall()
             cols = [c[2] for c in col_rows]
             indexes.append({
@@ -147,8 +183,9 @@ class DatabaseEngine:
 
     def get_row_count(self, table_name: str) -> int:
         """Returns the total number of rows in a table."""
+        q_table = quote_identifier(table_name)
         cursor = self.conn.cursor()
-        cursor.execute(f"SELECT COUNT(*) FROM {table_name};")
+        cursor.execute(f"SELECT COUNT(*) FROM {q_table};")
         row = cursor.fetchone()
         return row[0] if row else 0
 
@@ -166,7 +203,7 @@ class DatabaseEngine:
             INSERT INTO _system_actions_log (
                 action_type, target_table, target_id, before_state, after_state, details, status
             ) VALUES (?, ?, ?, ?, ?, ?, ?);
-        """, (action_type, target_table, str(target_id) if target_id else None, b_str, a_str, details, status))
+        """, (action_type, target_table, str(target_id) if target_id is not None else None, b_str, a_str, details, status))
         self.conn.commit()
 
     def quarantine_record(self, source_table: str, payload: Any, reason: str, severity: str = "MEDIUM") -> int:

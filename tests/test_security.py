@@ -55,6 +55,21 @@ class TestSecuritySentinel(unittest.TestCase):
         self.assertGreaterEqual(overview["total_incidents_detected"], 1)
         self.assertIn(overview["threat_level"], ["MONITORED (AMBER)", "ELEVATED (RED)"])
 
+    def test_06_reject_unsafe_sql_identifiers(self):
+        """Test that DatabaseEngine rejects SQL injection in table/column identifiers."""
+        with self.assertRaises(ValueError):
+            self.engine.get_columns("customers; DROP TABLE customers; --")
+        with self.assertRaises(ValueError):
+            self.engine.get_row_count("customers WHERE 1=1")
+
+    def test_07_oversized_payload_blocked(self):
+        """Test that oversized payloads are blocked to prevent ReDoS/DB bloat."""
+        huge = "A" * (self.security.MAX_QUERY_INSPECT_LENGTH + 100)
+        is_safe, desc, severity = self.security.inspect_query(huge, actor="dos_client")
+        self.assertFalse(is_safe)
+        self.assertIn("OVERSIZED_PAYLOAD", desc)
+        self.assertEqual(severity, "HIGH")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -107,13 +107,14 @@ class SystemReporter:
 
     def get_recent_actions(self, limit: int = 15) -> List[Dict[str, Any]]:
         """Retrieves the recent autonomous action audit trail."""
+        safe_limit = max(1, min(int(limit), 1000))
         cursor = self.conn.cursor()
         cursor.execute("""
             SELECT action_id, action_type, target_table, target_id, details, status, executed_at
             FROM _system_actions_log
             ORDER BY action_id DESC
             LIMIT ?;
-        """, (limit,))
+        """, (safe_limit,))
         return [dict(r) for r in cursor.fetchall()]
 
     def render_console_dashboard(self) -> str:
@@ -137,7 +138,7 @@ class SystemReporter:
         ]
 
         for tbl, s in overview["storage_summary"]["tables"].items():
-            lines.append(f"    &bull; {tbl:<20} {s['rows']} rows | {s['indexes']} indexes")
+            lines.append(f"    • {tbl:<20} {s['rows']} rows | {s['indexes']} indexes")
 
         lines.extend([
             "-" * 78,
@@ -145,7 +146,7 @@ class SystemReporter:
             f"  Total Logged  : {overview['autonomous_actions']['total_actions_logged']} actions executed",
         ])
         for act, cnt in overview["autonomous_actions"]["breakdown"].items():
-            lines.append(f"    &bull; {act:<30} : {cnt}")
+            lines.append(f"    • {act:<30} : {cnt}")
 
         lines.extend([
             "-" * 78,
@@ -156,7 +157,7 @@ class SystemReporter:
             f"  Incidents     : {overview['security_summary']['total_incidents_detected']} threats intercepted",
         ])
         for sev, cnt in overview["security_summary"]["severity_breakdown"].items():
-            lines.append(f"    &bull; [{sev}] : {cnt}")
+            lines.append(f"    • [{sev}] : {cnt}")
 
         lines.append("=" * 78)
         return "\n".join(lines)
