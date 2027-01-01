@@ -2,14 +2,15 @@
 """build_sentinel_manual.py - Generates the complete technical specification and operations PDF manual for Database Sentinel."""
 
 import os
-import sys
 import shutil
+import sys
 import subprocess
+import tempfile
 from pathlib import Path
 
-OUTPUT_HTML = Path("/tmp/database_sentinel_manual.html")
-OUTPUT_PDF = Path(__file__).resolve().parent / "Database_Sentinel_Complete_Manual.pdf"
-REPO_PDF = Path(__file__).resolve().parent / "Database_Sentinel_Complete_Manual.pdf"
+DOCS_DIR = Path(__file__).resolve().parent
+REPO_PDF = DOCS_DIR / "Database_Sentinel_Complete_Manual.pdf"
+OUTPUT_PDF = Path(os.getenv("SENTINEL_MANUAL_OUTPUT", str(REPO_PDF)))
 
 CSS = """
 @page {
@@ -934,34 +935,48 @@ CREATE TABLE IF NOT EXISTS orders (
 </html>"""
     return html_template.replace("/*SENTINEL_INLINE_CSS*/", CSS)
 
+def _find_chrome_binary() -> str:
+    env_bin = os.getenv("CHROME_BIN", "").strip()
+    if env_bin and Path(env_bin).exists():
+        return env_bin
+    for candidate in ("google-chrome", "chromium", "chromium-browser"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if mac_chrome.exists():
+        return str(mac_chrome)
+    raise FileNotFoundError("Could not locate google-chrome or chromium binary (set CHROME_BIN env var).")
+
+
 def compile_manual():
     html_content = generate_manual_html()
-    with open(OUTPUT_HTML, "w", encoding="utf-8") as f:
-        f.write(html_content)
-    print(f"Generated HTML template at: {OUTPUT_HTML} ({len(html_content)} bytes)")
+    chrome_bin = _find_chrome_binary()
+    OUTPUT_PDF.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sentinel_manual_") as tmpdir:
+        tmp_html = Path(tmpdir) / "database_sentinel_manual.html"
+        tmp_html.write_text(html_content, encoding="utf-8")
+        print(f"Generated HTML template at: {tmp_html} ({len(html_content)} bytes)")
 
-    cmd = [
-        shutil.which("google-chrome") or shutil.which("chromium") or "google-chrome",
-        "--headless=new",
-        "--no-sandbox",
-        "--disable-gpu",
-        "--no-pdf-header-footer",
-        f"--print-to-pdf={OUTPUT_PDF}",
-        str(OUTPUT_HTML)
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        print("Error compiling PDF:", res.stderr)
-        sys.exit(1)
+        cmd = [
+            chrome_bin,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--no-pdf-header-footer",
+            f"--print-to-pdf={OUTPUT_PDF}",
+            str(tmp_html),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            print("Error compiling PDF:", res.stderr)
+            sys.exit(1)
 
-    # Also copy to docs/ inside repository if paths differ
     if OUTPUT_PDF.resolve() != REPO_PDF.resolve():
         shutil.copyfile(OUTPUT_PDF, REPO_PDF)
 
     size_kb = OUTPUT_PDF.stat().st_size / 1024
-    print(f"SUCCESS! Database Sentinel Manual PDF compiled at:")
-    print(f"  1. {OUTPUT_PDF} ({size_kb:.1f} KB)")
-    print(f"  2. {REPO_PDF} ({size_kb:.1f} KB)")
+    print(f"SUCCESS! Database Sentinel Manual PDF compiled at: {OUTPUT_PDF} ({size_kb:.1f} KB)")
 
 if __name__ == "__main__":
     compile_manual()
